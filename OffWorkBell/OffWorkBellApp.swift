@@ -13,9 +13,10 @@ final class NotificationDelegate: NSObject, UIApplicationDelegate, UNUserNotific
     }
     func userNotificationCenter(_ center: UNUserNotificationCenter, didReceive response: UNNotificationResponse, withCompletionHandler completion: @escaping () -> Void) {
         let day = response.notification.request.content.userInfo["day"] as? String
+        let taskID = response.notification.request.content.userInfo["taskID"] as? String
         let action = response.actionIdentifier
         Task { @MainActor in
-            await ReminderStore.shared.handleNotification(action: action, day: day)
+            await ReminderStore.shared.handleNotification(action: action, day: day, taskID: taskID)
             completion()
         }
     }

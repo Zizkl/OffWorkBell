@@ -10,95 +10,113 @@ struct ReminderSettings: Codable, Equatable {
     var weekdays = [2, 3, 4, 5, 6]
 }
 
+struct ReminderItem: Codable, Identifiable, Equatable {
+    var id = UUID()
+    var name = "新任务"
+    var settings = ReminderSettings()
+    var shortcutName = ""
+    var records: [String: Date] = [:]
+    var snoozeDay: String?
+    var snoozeAt: Date?
+}
+
 @MainActor
 final class ReminderStore: ObservableObject {
     static let shared = ReminderStore()
-    @Published var settings: ReminderSettings
-    @Published var records: [String: Date]
-    @Published var next: Date?
+    static let legacyID = UUID(uuidString: "00000000-0000-0000-0000-000000000001")!
+    @Published var items: [ReminderItem]
+    @Published var next: [UUID: Date] = [:]
     @Published var authorization: UNAuthorizationStatus = .notDetermined
     @Published var problem = ""
     private let defaults = UserDefaults.standard
     private let center = UNUserNotificationCenter.current()
-    private var snoozeDay: String?
-    private var snoozeAt: Date?
     private var scheduling = false
     private var dirty = false
+    private var storageError = false
     init() {
         let d = UserDefaults.standard
-        settings = d.data(forKey: "settings").flatMap { try? JSONDecoder().decode(ReminderSettings.self, from: $0) } ?? ReminderSettings()
-        records = d.data(forKey: "records").flatMap { try? JSONDecoder().decode([String: Date].self, from: $0) } ?? [:]
-        snoozeDay = d.string(forKey: "snoozeDay")
-        snoozeAt = d.object(forKey: "snoozeAt") as? Date
+        if let data = d.data(forKey: "tasks.v2") {
+            if let saved = try? JSONDecoder().decode([ReminderItem].self, from: data) { items = saved }
+            else { items = []; storageError = true; problem = "无法读取任务数据，请勿删除应用。" }
+        } else {
+            var old = ReminderItem()
+            old.id = Self.legacyID; old.name = "下班打卡"
+            old.settings = d.data(forKey: "settings").flatMap { try? JSONDecoder().decode(ReminderSettings.self, from: $0) } ?? ReminderSettings()
+            old.records = d.data(forKey: "records").flatMap { try? JSONDecoder().decode([String: Date].self, from: $0) } ?? [:]
+            old.snoozeDay = d.string(forKey: "snoozeDay"); old.snoozeAt = d.object(forKey: "snoozeAt") as? Date
+            old.shortcutName = d.string(forKey: "shortcutName") ?? ""
+            items = [old]
+        }
     }
     func dayKey(_ date: Date) -> String {
-        let f = DateFormatter()
-        f.locale = Locale(identifier: "en_US_POSIX")
-        f.calendar = Calendar(identifier: .gregorian)
-        f.dateFormat = "yyyy-MM-dd"
+        let f = DateFormatter(); f.locale = Locale(identifier: "en_US_POSIX"); f.calendar = Calendar(identifier: .gregorian); f.dateFormat = "yyyy-MM-dd"
         return f.string(from: date)
     }
     var todayKey: String { dayKey(Date()) }
-    var doneToday: Bool { records[todayKey] != nil }
     func persist() {
-        defaults.set(try? JSONEncoder().encode(settings), forKey: "settings")
-        defaults.set(try? JSONEncoder().encode(records), forKey: "records")
-        defaults.set(snoozeDay, forKey: "snoozeDay")
-        defaults.set(snoozeAt, forKey: "snoozeAt")
+        guard !storageError else { return }
+        do { defaults.set(try JSONEncoder().encode(items), forKey: "tasks.v2") }
+        catch { problem = "保存任务失败：" + error.localizedDescription }
     }
-    func update() {
-        persist()
-        Task { await refresh() }
+    func save(_ draft: ReminderItem) {
+        guard !storageError else { return }
+        if let i = items.firstIndex(where: { $0.id == draft.id }) {
+            var updated = draft; updated.records = items[i].records; updated.snoozeDay = items[i].snoozeDay; updated.snoozeAt = items[i].snoozeAt; items[i] = updated
+        } else { items.append(draft) }
+        persist(); Task { await refresh() }
+    }
+    func delete(_ id: UUID) {
+        guard !storageError else { return }
+        items.removeAll { $0.id == id }; persist(); Task { await refresh() }
     }
     func requestPermission() async {
         do { _ = try await center.requestAuthorization(options: [.alert, .sound, .badge]) }
-        catch { await refresh(); problem = error.localizedDescription; return }
+        catch { problem = error.localizedDescription; return }
         await refresh()
     }
     func refresh() async {
         authorization = await center.notificationSettings().authorizationStatus
+        guard !storageError else { return }
         await reschedule()
     }
-    func mark(_ day: String) async {
-        records[day] = Date()
-        if snoozeDay == day { snoozeDay = nil; snoozeAt = nil }
-        persist()
-        await refresh()
+    func mark(_ id: UUID, day: String) async {
+        guard !storageError, let i = items.firstIndex(where: { $0.id == id }) else { return }
+        items[i].records[day] = Date()
+        if items[i].snoozeDay == day { items[i].snoozeDay = nil; items[i].snoozeAt = nil }
+        persist(); await refresh()
     }
-    func undo() async {
-        records.removeValue(forKey: todayKey)
-        snoozeDay = nil; snoozeAt = nil
-        persist()
-        await refresh()
+    func undo(_ id: UUID) async {
+        guard !storageError, let i = items.firstIndex(where: { $0.id == id }) else { return }
+        items[i].records.removeValue(forKey: todayKey); items[i].snoozeDay = nil; items[i].snoozeAt = nil
+        persist(); await refresh()
     }
-    func snooze() async {
-        guard !doneToday else { return }
-        snoozeDay = todayKey
-        snoozeAt = Date().addingTimeInterval(20 * 60)
-        persist()
-        await refresh()
+    func snooze(_ id: UUID) async {
+        guard !storageError, let i = items.firstIndex(where: { $0.id == id }), items[i].records[todayKey] == nil else { return }
+        items[i].snoozeDay = todayKey; items[i].snoozeAt = Date().addingTimeInterval(20 * 60)
+        persist(); await refresh()
     }
-    func handleNotification(action: String, day: String?) async {
-        guard let day else { await refresh(); return }
-        if action == "DONE" { await mark(day) }
-        else if action == "SNOOZE", day == todayKey { await snooze() }
+    func handleNotification(action: String, day: String?, taskID: String?) async {
+        guard let day = day else { await refresh(); return }
+        guard let id = taskID == nil ? Self.legacyID : taskID.flatMap(UUID.init(uuidString:)) else { await refresh(); return }
+        if action == "DONE" { await mark(id, day: day) }
+        else if action == "SNOOZE", day == todayKey { await snooze(id) }
         else { await refresh() }
     }
-    func plan(now: Date) -> [(String, Date)] {
-        guard settings.enabled, authorization == .authorized || authorization == .provisional else { return [] }
-        let cal = Calendar.current
-        let today = cal.startOfDay(for: now)
-        var result: [(String, Date)] = []
+    func candidates(_ item: ReminderItem, now: Date) -> [(UUID, String, String, Date)] {
+        let s = item.settings
+        guard s.enabled, authorization == .authorized || authorization == .provisional else { return [] }
+        let cal = Calendar.current; let today = cal.startOfDay(for: now)
+        var result: [(UUID, String, String, Date)] = []
         for offset in 0..<30 {
             guard let day = cal.date(byAdding: .day, value: offset, to: today) else { continue }
             let key = dayKey(day)
-            guard settings.weekdays.contains(cal.component(.weekday, from: day)), records[key] == nil else { continue }
-            guard let first = cal.date(bySettingHour: settings.startMinutes / 60, minute: settings.startMinutes % 60, second: 0, of: day),
-                  let last = cal.date(bySettingHour: settings.endMinutes / 60, minute: settings.endMinutes % 60, second: 0, of: day) else { continue }
-            var time = key == snoozeDay ? (snoozeAt ?? first) : first
+            guard s.weekdays.contains(cal.component(.weekday, from: day)), item.records[key] == nil else { continue }
+            guard let first = cal.date(bySettingHour: s.startMinutes / 60, minute: s.startMinutes % 60, second: 0, of: day),
+                  let last = cal.date(bySettingHour: s.endMinutes / 60, minute: s.endMinutes % 60, second: 0, of: day) else { continue }
+            var time = key == item.snoozeDay ? (item.snoozeAt ?? first) : first
             while time <= last && result.count < 60 {
-                if time > now.addingTimeInterval(2) { result.append((key, time)) }
-                time = time.addingTimeInterval(Double(max(1, settings.interval) * 60))
+                if time > now.addingTimeInterval(2) { result.append((item.id, key, item.name, time)) }
+                time = time.addingTimeInterval(Double(max(1, s.interval) * 60))
             }
             if result.count >= 60 { break }
         }
@@ -112,24 +130,18 @@ final class ReminderStore: ObservableObject {
             dirty = false
             let old = await center.pendingNotificationRequests()
             center.removePendingNotificationRequests(withIdentifiers: old.map { $0.identifier }.filter { $0.hasPrefix("owb.") })
-            let items = plan(now: Date())
-            next = nil
-            problem = ""
-            for (day, date) in items {
+            let now = Date()
+            let plan = items.flatMap { candidates($0, now: now) }.sorted { $0.3 < $1.3 }.prefix(60)
+            next = [:]
+            for (id, day, name, date) in plan {
                 let content = UNMutableNotificationContent()
-                content.title = "下班铃"
-                content.body = "记得下班打卡。"
-                content.categoryIdentifier = "CLOCK_OUT"
-                content.userInfo = ["day": day]
-                content.sound = .default
+                content.title = "下班铃"; content.body = name; content.categoryIdentifier = "CLOCK_OUT"
+                content.userInfo = ["day": day, "taskID": id.uuidString]; content.sound = .default
                 let parts = Calendar.current.dateComponents([.year, .month, .day, .hour, .minute, .second], from: date)
                 let trigger = UNCalendarNotificationTrigger(dateMatching: parts, repeats: false)
-                let id = "owb." + day + "." + String(Int(date.timeIntervalSince1970))
-                let request = UNNotificationRequest(identifier: id, content: content, trigger: trigger)
-                do {
-                    try await center.add(request)
-                    if next == nil { next = date }
-                } catch { problem = error.localizedDescription }
+                let request = UNNotificationRequest(identifier: "owb.\(id.uuidString).\(day).\(Int(date.timeIntervalSince1970))", content: content, trigger: trigger)
+                do { try await center.add(request); if next[id] == nil { next[id] = date } }
+                catch { problem = error.localizedDescription }
                 if dirty { break }
             }
         } while dirty
@@ -149,134 +161,126 @@ enum ShortcutLink {
 
 struct ContentView: View {
     @EnvironmentObject var store: ReminderStore
-    @AppStorage("shortcutName") private var shortcutName = ""
     @Environment(\.openURL) private var openURL
     @State private var shortcutProblem = ""
     @State private var showShortcutProblem = false
-    private func launchShortcut() {
-        guard let url = ShortcutLink.url(name: shortcutName) else {
-            shortcutProblem = "请先在提醒设置中填写快捷指令名称。"
-            showShortcutProblem = true
-            return
+    private func launch(_ item: ReminderItem) {
+        guard let url = ShortcutLink.url(name: item.shortcutName) else {
+            shortcutProblem = "请先在任务设置中填写快捷指令名称。"; showShortcutProblem = true; return
         }
         openURL(url) { accepted in
-            if !accepted {
-                shortcutProblem = "无法打开快捷指令。请检查设备是否安装快捷指令。"
-                showShortcutProblem = true
-            }
+            if !accepted { shortcutProblem = "无法打开快捷指令，请检查设备是否安装快捷指令。"; showShortcutProblem = true }
         }
     }
     var body: some View {
         NavigationStack {
             List {
-                Section {
-                    VStack(alignment: .leading, spacing: 12) {
-                        Text(Date(), style: .date).font(.subheadline).foregroundStyle(.secondary)
-                        Label(store.doneToday ? "今日已确认" : "今日未打卡", systemImage: store.doneToday ? "checkmark.circle.fill" : "bell.badge.fill")
-                            .font(.title2.bold()).foregroundStyle(store.doneToday ? Color.green : Color.orange)
-                        if let next = store.next {
-                            Text("下次提醒：" + next.formatted(date: .abbreviated, time: .shortened)).font(.subheadline)
-                        } else { Text("当前没有已安排的提醒").font(.subheadline).foregroundStyle(.secondary) }
-                    }.padding(.vertical, 8)
-                    if store.doneToday {
-                        Button("撤销今日确认") { Task { await store.undo() } }
-                    } else {
-                        Button("去打卡（快捷指令）") { launchShortcut() }
-                        Button("已打卡") { Task { await store.mark(store.todayKey) } }
-                        Button("20分钟后提醒") { Task { await store.snooze() } }
-                    }
-                } footer: {
-                    Text("此处仅记录手动确认，不代表考勤系统中的打卡结果。延后提醒不会超过当天最晚时间。")
+                if store.items.isEmpty { Text("暂无任务，请添加任务。").foregroundStyle(.secondary) }
+                ForEach(store.items) { item in
+                    Section {
+                        Label(item.records[store.todayKey] == nil ? "今日未完成" : "今日已确认", systemImage: item.records[store.todayKey] == nil ? "bell.badge.fill" : "checkmark.circle.fill")
+                            .foregroundStyle(item.records[store.todayKey] == nil ? Color.orange : Color.green)
+                        if let date = store.next[item.id] { Text("下次提醒：" + date.formatted(date: .abbreviated, time: .shortened)).font(.subheadline) }
+                        else { Text(item.settings.enabled ? "暂无已安排的提醒" : "提醒已关闭").font(.subheadline).foregroundStyle(.secondary) }
+                        if item.records[store.todayKey] != nil {
+                            Button("撤销今日确认") { Task { await store.undo(item.id) } }
+                        } else {
+                            Button("运行快捷指令") { launch(item) }
+                            Button("已完成") { Task { await store.mark(item.id, day: store.todayKey) } }
+                            Button("20分钟后提醒") { Task { await store.snooze(item.id) } }
+                        }
+                        NavigationLink("编辑任务") { TaskEditorView(item: item, isNew: false) }
+                        NavigationLink("历史记录") { HistoryView(id: item.id) }
+                    } header: { Text(item.name) }
                 }
-                if store.authorization == .notDetermined {
-                    Section { Button("开启通知") { Task { await store.requestPermission() } } }
-                } else if store.authorization == .denied {
-                    Section { Text("通知已关闭，请在系统设置中允许通知。") }
-                }
+                if store.authorization == .notDetermined { Section { Button("开启通知") { Task { await store.requestPermission() } } } }
+                else if store.authorization == .denied { Section { Text("通知已关闭，请在系统设置中允许通知。") } }
                 if !store.problem.isEmpty { Section { Text(store.problem).foregroundStyle(.red) } }
-                Section {
-                    NavigationLink("提醒设置") { SettingsView() }
-                    NavigationLink("历史记录") { HistoryView() }
-                } footer: {
-                    Text("系统限制待发通知数量。请定期打开 App 以补充提醒；长时间不打开可能停止后续提醒。")
-                }
+                Section { NavigationLink("添加任务") { TaskEditorView(item: ReminderItem(), isNew: true) } }
+                footer: { Text("每个任务独立确认。系统限制待发通知数量；请定期打开 App 以补充提醒。快捷指令不会自动确认完成。") }
             }
             .navigationTitle("下班铃")
-            .alert("快捷指令", isPresented: $showShortcutProblem) { Button("好", role: .cancel) { } } message: { Text(shortcutProblem) }
+            .alert("快捷指令", isPresented: $showShortcutProblem) { Button("好", role: .cancel) {} } message: { Text(shortcutProblem) }
         }
     }
 }
 
-struct SettingsView: View {
+struct TaskEditorView: View {
     @EnvironmentObject var store: ReminderStore
-    @AppStorage("shortcutName") private var shortcutName = ""
-    @State private var shortcutDraft = ""
     @Environment(\.dismiss) private var dismiss
-    @State private var draft = ReminderSettings()
+    @State private var draft: ReminderItem
     @State private var invalid = false
+    @State private var deleting = false
+    let isNew: Bool
     private let names = ["周日", "周一", "周二", "周三", "周四", "周五", "周六"]
-    func timeBinding(_ key: WritableKeyPath<ReminderSettings, Int>) -> Binding<Date> {
+    init(item: ReminderItem, isNew: Bool) { _draft = State(initialValue: item); self.isNew = isNew }
+    private func timeBinding(_ key: WritableKeyPath<ReminderSettings, Int>) -> Binding<Date> {
         Binding(get: {
-            let minutes = draft[keyPath: key]
+            let minutes = draft.settings[keyPath: key]
             return Calendar.current.date(bySettingHour: minutes / 60, minute: minutes % 60, second: 0, of: Date()) ?? Date()
         }, set: { value in
             let c = Calendar.current.dateComponents([.hour, .minute], from: value)
-            draft[keyPath: key] = (c.hour ?? 0) * 60 + (c.minute ?? 0)
+            draft.settings[keyPath: key] = (c.hour ?? 0) * 60 + (c.minute ?? 0)
         })
     }
     var body: some View {
         Form {
-            Section {
-                Toggle("开启提醒", isOn: $draft.enabled)
+            Section("任务") {
+                TextField("任务名称", text: $draft.name)
+                Toggle("开启提醒", isOn: $draft.settings.enabled)
+            }
+            Section("提醒时间") {
                 DatePicker("开始时间", selection: timeBinding(\.startMinutes), displayedComponents: .hourAndMinute)
                 DatePicker("结束时间", selection: timeBinding(\.endMinutes), displayedComponents: .hourAndMinute)
-                Stepper("提醒间隔：\(draft.interval) 分钟", value: $draft.interval, in: 5...120, step: 5)
-            } header: { Text("提醒时间") }
-            Section {
-                TextField("快捷指令名称", text: $shortcutDraft)
-            } header: { Text("打卡快捷指令") } footer: { Text("填写设备中快捷指令的准确名称；点击去打卡会启动它，不会自动确认打卡成功。") }
+                Stepper("提醒间隔：\(draft.settings.interval) 分钟", value: $draft.settings.interval, in: 5...120, step: 5)
+            }
+            Section("快捷指令") {
+                TextField("快捷指令名称", text: $draft.shortcutName)
+                Text("填写设备中快捷指令的准确名称；运行后仍需手动确认。").font(.footnote).foregroundStyle(.secondary)
+            }
             Section("工作日") {
                 ForEach(1...7, id: \.self) { day in
-                    Toggle(names[day - 1], isOn: Binding(get: { draft.weekdays.contains(day) }, set: { enabled in
-                        draft.weekdays.removeAll { $0 == day }
-                        if enabled { draft.weekdays.append(day); draft.weekdays.sort() }
+                    Toggle(names[day - 1], isOn: Binding(get: { draft.settings.weekdays.contains(day) }, set: { enabled in
+                        draft.settings.weekdays.removeAll { $0 == day }
+                        if enabled { draft.settings.weekdays.append(day); draft.settings.weekdays.sort() }
                     }))
                 }
             }
+            if !isNew { Section { Button("删除任务", role: .destructive) { deleting = true } } }
         }
-        .navigationTitle("提醒设置")
-        .onAppear { draft = store.settings; shortcutDraft = shortcutName }
+        .navigationTitle(isNew ? "添加任务" : "编辑任务")
         .toolbar {
             Button("保存") {
-                guard draft.startMinutes <= draft.endMinutes, !draft.enabled || !draft.weekdays.isEmpty else { invalid = true; return }
-                shortcutName = shortcutDraft.trimmingCharacters(in: .whitespacesAndNewlines)
-                store.settings = draft
-                store.update()
-                dismiss()
+                draft.name = draft.name.trimmingCharacters(in: .whitespacesAndNewlines)
+                draft.shortcutName = draft.shortcutName.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !draft.name.isEmpty, draft.settings.startMinutes <= draft.settings.endMinutes, !draft.settings.enabled || !draft.settings.weekdays.isEmpty else { invalid = true; return }
+                store.save(draft); dismiss()
             }
         }
-        .alert("设置无效", isPresented: $invalid) {
-            Button("好", role: .cancel) { }
-        } message: { Text("结束时间不能早于开始时间；开启提醒时请至少选择一个工作日。") }
+        .alert("设置无效", isPresented: $invalid) { Button("好", role: .cancel) {} } message: { Text("请填写任务名称；结束时间不能早于开始时间；开启提醒时至少选择一个工作日。") }
+        .confirmationDialog("删除此任务及其记录？", isPresented: $deleting, titleVisibility: .visible) {
+            Button("删除任务", role: .destructive) { store.delete(draft.id); dismiss() }
+            Button("取消", role: .cancel) {}
+        }
     }
 }
 
 struct HistoryView: View {
     @EnvironmentObject var store: ReminderStore
+    let id: UUID
     var body: some View {
         List {
-            if store.records.isEmpty {
-                Text("暂无确认记录").foregroundStyle(.secondary)
-            } else {
-                ForEach(store.records.keys.sorted(by: >), id: \.self) { day in
-                    HStack {
-                        Text(day)
-                        Spacer()
-                        Text("已确认").foregroundStyle(.green)
-                        if let date = store.records[day] { Text(date, style: .time).foregroundStyle(.secondary) }
+            if let item = store.items.first(where: { $0.id == id }) {
+                if item.records.isEmpty { Text("暂无确认记录").foregroundStyle(.secondary) }
+                else {
+                    ForEach(item.records.keys.sorted(by: >), id: \.self) { day in
+                        HStack {
+                            Text(day); Spacer(); Text("已确认").foregroundStyle(.green)
+                            if let date = item.records[day] { Text(date, style: .time).foregroundStyle(.secondary) }
+                        }
                     }
                 }
-            }
+            } else { Text("任务已删除") }
         }
         .navigationTitle("历史记录")
     }
